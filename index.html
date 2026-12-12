@@ -313,7 +313,7 @@ let loadingUsesAI = false; // для текста на экране загруз
 // Если прямой доступ к Google из браузера заблокирован (провайдер/антивирус/корп. политика),
 // разверни gemini-proxy-worker.js на Cloudflare Workers (инструкция в самом файле) и вставь
 // сюда адрес своего воркера. Если оставить пустым — игра стучится в Google напрямую, как раньше.
-const GEMINI_PROXY_URL = "https://gemini-proxy.scamguardrm.workers.dev"; // например: "https://gemini-proxy.твой-поддомен.workers.dev"
+const GEMINI_PROXY_URL = ""; // например: "https://gemini-proxy.твой-поддомен.workers.dev"
 
 /* ================== УТИЛИТЫ ================== */
 
@@ -474,6 +474,7 @@ function renderLobby() {
         <div style="margin-top:14px; text-align:left">
           ${GEMINI_PROXY_URL ? `
             <div class="hint">🤖 ИИ-генерация включена через свой прокси (ключ хранится на сервере).</div>
+            <div class="hint" style="word-break:break-all; opacity:0.6">Адрес прокси: ${escapeHtml(GEMINI_PROXY_URL)}</div>
           ` : `
             <div class="prompt-label">ИИ-генерация заданий (необязательно)</div>
             <input id="geminiKeyInput" placeholder="Ключ Gemini API (ai.google.dev)" value="${geminiApiKey}" oninput="geminiApiKey=this.value.trim()">
