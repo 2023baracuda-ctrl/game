@@ -205,13 +205,23 @@ function randPrompt() {
 
 /* ---- генерация задания через Gemini (опционально, только у хоста) ---- */
 
+const AI_TIMEOUT_MS = 8000; // если Gemini не ответил за 8 сек — не ждём, берём из списка
+
 async function generatePromptAI() {
-  if (!geminiApiKey) return randPrompt();
+  if (!geminiApiKey) {
+    const p = randPrompt();
+    p.aiGenerated = false;
+    return p;
+  }
   const sysPrompt = `Придумай ОДНО короткое задание для вечеринки-игры "Гонка на выживание: одно слово" на русском языке.
 Формат — одна фраза вида "Категория — на букву «Х»" ИЛИ просто категория без буквы (например "Причина опоздания, в которую никто не поверит").
 Задание должно подразумевать короткий ответ (одно слово или короткая фраза), юмористическое, про бытовые/абсурдные темы.
 Не повторяй эти уже использованные темы: ${usedPromptTexts.slice(-8).join(" | ") || "(ещё нет)"}.
 Ответь СТРОГО в виде JSON без пояснений: {"text": "полный текст задания который увидят игроки"}`;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
+
   try {
     const resp = await fetch(
       "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent",
@@ -225,21 +235,39 @@ async function generatePromptAI() {
           contents: [{ parts: [{ text: sysPrompt }] }],
           generationConfig: { temperature: 1.1, maxOutputTokens: 200 },
         }),
+        signal: controller.signal,
       }
     );
-    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    clearTimeout(timeoutId);
+    if (!resp.ok) {
+      let bodyText = "";
+      try { bodyText = await resp.text(); } catch(e2) {}
+      throw new Error("HTTP " + resp.status + (bodyText ? ": " + bodyText.slice(0, 200) : ""));
+    }
     const data = await resp.json();
     const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+    if (!raw) throw new Error("пустой ответ: " + JSON.stringify(data).slice(0, 200));
     const cleaned = raw.replace(/```json|```/g, "").trim();
-    const parsed = JSON.parse(cleaned);
+    let parsed;
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch (parseErr) {
+      throw new Error("не распарсился JSON, сырой текст: " + cleaned.slice(0, 200));
+    }
     if (parsed.text) {
       usedPromptTexts.push(parsed.text);
       return { text: parsed.text, letter: null, aiGenerated: true };
     }
-    throw new Error("empty text");
+    throw new Error("нет поля text: " + cleaned.slice(0, 200));
   } catch (e) {
-    console.warn("Gemini generation failed, falling back to local list:", e);
-    return randPrompt();
+    clearTimeout(timeoutId);
+    const reason = e?.name === "AbortError" ? "таймаут " + (AI_TIMEOUT_MS/1000) + " сек" : e.message;
+    console.warn("Gemini generation failed:", reason);
+    const p = randPrompt();
+    p.aiGenerated = false;
+    p.aiFailed = true;
+    p.aiFailReason = reason;
+    return p;
   }
 }
 
@@ -268,6 +296,7 @@ let state = {
 let localTimerInterval = null;
 let geminiApiKey = "";
 let usedPromptTexts = []; // чтобы ИИ не повторял уже выпавшие
+let loadingUsesAI = false; // для текста на экране загрузки
 
 /* ================== УТИЛИТЫ ================== */
 
@@ -430,8 +459,10 @@ function renderLobby() {
           <input id="geminiKeyInput" placeholder="Ключ Gemini API (ai.google.dev)" value="${geminiApiKey}" oninput="geminiApiKey=this.value.trim()">
           <div class="hint" style="margin-top:-6px; margin-bottom:10px">Без ключа используется встроенный список заданий.</div>
         </div>
-        <button onclick="startRound()" ${Object.keys(state.players).length < 1 ? 'disabled' : ''}>▶️ Начать раунд</button>
-        <div class="hint">Как хост, ты запускаешь раунды для всех.</div>
+        <button onclick="startRound()" ${Object.keys(state.players).length < 2 ? 'disabled' : ''}>▶️ Начать раунд</button>
+        <div class="hint">${Object.keys(state.players).length < 2
+          ? 'Ждём ещё хотя бы одного игрока — кнопка станет активна, когда все подключатся.'
+          : 'Как хост, ты запускаешь раунды для всех — жми, когда все готовы.'}</div>
       ` : `<div class="hint"><span class="status-dot"></span>Ждём, пока хост начнёт раунд…</div>`}
     </div>
   `);
@@ -443,6 +474,7 @@ async function startRound() {
   if (!isHost) return;
   state.round += 1;
   state.phase = "loading";
+  loadingUsesAI = !!geminiApiKey;
   renderCurrentScreen();
   state.prompt = await generatePromptAI();
   state.answers = {};
@@ -522,8 +554,13 @@ function renderWriting() {
   render(`
     <div class="card">
       <div class="prompt-box">
-        <div class="prompt-label">Раунд ${state.round}${state.prompt.aiGenerated ? ' · 🤖 задание от ИИ' : ''}</div>
+        <div class="prompt-label">Раунд ${state.round}${
+          state.prompt.aiGenerated ? ' · 🤖 задание от ИИ'
+          : state.prompt.aiFailed ? ' · 📋 из списка (ИИ не ответил)'
+          : ''
+        }</div>
         <div class="prompt-text">${escapeHtml(state.prompt.text)}</div>
+        ${state.prompt.aiFailed && isHost ? `<div class="hint" style="color:var(--bad); margin-top:6px">Причина: ${escapeHtml(state.prompt.aiFailReason || '?')}</div>` : ''}
       </div>
       <div class="timer ${secsLeft <= 5 ? 'urgent' : ''}" id="timerEl">${secsLeft}</div>
       ${already ? `
@@ -648,7 +685,11 @@ function renderScores() {
 
 function renderCurrentScreen() {
   if (state.phase === "lobby") renderLobby();
-  else if (state.phase === "loading") render(`<div class="card center">🤖 Придумываю задание…</div>`);
+  else if (state.phase === "loading") render(`<div class="card center">${
+    loadingUsesAI
+      ? '🤖 Спрашиваю у ИИ задание… (до 8 секунд, если не ответит — возьмём из списка)'
+      : '📋 Беру задание из встроенного списка…'
+  }</div>`);
   else if (state.phase === "writing") renderWriting();
   else if (state.phase === "voting") renderVoting();
   else if (state.phase === "scores") renderScores();
