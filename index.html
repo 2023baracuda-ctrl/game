@@ -208,7 +208,8 @@ function randPrompt() {
 const AI_TIMEOUT_MS = 8000; // если Gemini не ответил за 8 сек — не ждём, берём из списка
 
 async function generatePromptAI() {
-  if (!geminiApiKey) {
+  const usingProxy = !!GEMINI_PROXY_URL;
+  if (!usingProxy && !geminiApiKey) {
     const p = randPrompt();
     p.aiGenerated = false;
     return p;
@@ -223,22 +224,32 @@ async function generatePromptAI() {
   const timeoutId = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
 
   try {
-    // ключ передаём через query-параметр (как в ручной проверке через адресную строку),
-    // а не через заголовок x-goog-api-key — так запрос меньше шансов словить блокировку
-    const resp = await fetch(
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=" + encodeURIComponent(geminiApiKey),
-      {
+    const payload = {
+      contents: [{ parts: [{ text: sysPrompt }] }],
+      generationConfig: { temperature: 1.1, maxOutputTokens: 200 },
+    };
+
+    let resp;
+    if (usingProxy) {
+      // идём через свой Cloudflare Worker — ключ хранится там, на сервере
+      resp = await fetch(GEMINI_PROXY_URL, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: sysPrompt }] }],
-          generationConfig: { temperature: 1.1, maxOutputTokens: 200 },
-        }),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gemini-flash-latest", payload }),
         signal: controller.signal,
-      }
-    );
+      });
+    } else {
+      // старый способ — напрямую из браузера в Google, ключ передаём в query-параметре
+      resp = await fetch(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=" + encodeURIComponent(geminiApiKey),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        }
+      );
+    }
     clearTimeout(timeoutId);
     if (!resp.ok) {
       let bodyText = "";
@@ -298,6 +309,11 @@ let localTimerInterval = null;
 let geminiApiKey = "";
 let usedPromptTexts = []; // чтобы ИИ не повторял уже выпавшие
 let loadingUsesAI = false; // для текста на экране загрузки
+
+// Если прямой доступ к Google из браузера заблокирован (провайдер/антивирус/корп. политика),
+// разверни gemini-proxy-worker.js на Cloudflare Workers (инструкция в самом файле) и вставь
+// сюда адрес своего воркера. Если оставить пустым — игра стучится в Google напрямую, как раньше.
+const GEMINI_PROXY_URL = "https://gemini-proxy.scamguardrm.workers.dev"; // например: "https://gemini-proxy.твой-поддомен.workers.dev"
 
 /* ================== УТИЛИТЫ ================== */
 
@@ -456,9 +472,13 @@ function renderLobby() {
       <div class="players">${names}</div>
       ${isHost ? `
         <div style="margin-top:14px; text-align:left">
-          <div class="prompt-label">ИИ-генерация заданий (необязательно)</div>
-          <input id="geminiKeyInput" placeholder="Ключ Gemini API (ai.google.dev)" value="${geminiApiKey}" oninput="geminiApiKey=this.value.trim()">
-          <div class="hint" style="margin-top:-6px; margin-bottom:10px">Без ключа используется встроенный список заданий.</div>
+          ${GEMINI_PROXY_URL ? `
+            <div class="hint">🤖 ИИ-генерация включена через свой прокси (ключ хранится на сервере).</div>
+          ` : `
+            <div class="prompt-label">ИИ-генерация заданий (необязательно)</div>
+            <input id="geminiKeyInput" placeholder="Ключ Gemini API (ai.google.dev)" value="${geminiApiKey}" oninput="geminiApiKey=this.value.trim()">
+            <div class="hint" style="margin-top:-6px; margin-bottom:10px">Без ключа используется встроенный список заданий.</div>
+          `}
         </div>
         <button onclick="startRound()" ${Object.keys(state.players).length < 2 ? 'disabled' : ''}>▶️ Начать раунд</button>
         <div class="hint">${Object.keys(state.players).length < 2
